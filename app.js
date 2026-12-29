@@ -6,7 +6,8 @@ import {
   update,
   get,
   onValue,
-  onDisconnect
+  onDisconnect,
+  remove
 } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js";
 
 const firebaseConfig = {
@@ -23,6 +24,7 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const db = getDatabase(app);
 
+const PLAYER_SESSION_KEY = "manhunt-player-session";
 const BARCELONA = [41.3874, 2.1686];
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -114,6 +116,50 @@ function serverNow() {
   return Date.now() + state.serverTimeOffset;
 }
 
+function savePlayerSession(roomCode, playerId, name, team) {
+  if (state.demo) return;
+  try {
+    localStorage.setItem(PLAYER_SESSION_KEY, JSON.stringify({
+      roomCode, playerId, name, team: team === "hunter" ? "hunter" : "runner"
+    }));
+  } catch (error) {
+    showToast(`Could not save this session on your device: ${error.message}`);
+  }
+}
+
+function clearPlayerSession() {
+  try {
+    localStorage.removeItem(PLAYER_SESSION_KEY);
+  } catch (error) {
+    showToast(`Could not clear this device's saved session: ${error.message}`);
+  }
+}
+
+function readPlayerSession() {
+  let serialized;
+  try {
+    serialized = localStorage.getItem(PLAYER_SESSION_KEY);
+  } catch (error) {
+    showLandingError(`Could not read the saved session: ${error.message}`);
+    return null;
+  }
+  if (!serialized) return null;
+  try {
+    const saved = JSON.parse(serialized);
+    if (!saved || typeof saved.roomCode !== "string" || !/^[A-HJ-NP-Z2-9]{4}$/.test(saved.roomCode)
+      || typeof saved.playerId !== "string" || !saved.playerId
+      || typeof saved.name !== "string" || !saved.name.trim()
+      || !["hunter", "runner"].includes(saved.team)) {
+      showLandingError("Saved session data is invalid. Leave this room or clear this site's stored data to continue.");
+      return null;
+    }
+    return saved;
+  } catch (error) {
+    showLandingError(`Could not read the saved session: ${error.message}`);
+    return null;
+  }
+}
+
 function normalizeTrail(rawTrail) {
   const entries = Array.isArray(rawTrail)
     ? rawTrail.map((point, index) => [index, point])
@@ -155,7 +201,7 @@ async function createRoom() {
       players: { [id]: { name, role: "runner", online: true, joinedAt: now } }
     };
     await set(ref(db, `rooms/${code}`), room);
-    await enterRoom(code, id, name, true);
+    await enterRoom(code, id, name, true, false, room);
   } catch (error) {
     showLandingError(error.message || "Unable to create room. Check the Firebase database configuration and rules.");
   } finally {
@@ -177,10 +223,7 @@ async function joinRoom() {
     const room = snapshot.val();
     if (room.game && room.game.startedAt) throw new Error("This game has already started and is no longer accepting players.");
     const id = makeId();
-    await set(ref(db, `rooms/${code}/players/${id}`), {
-      name, role: "runner", online: true, joinedAt: Date.now()
-    });
-    await enterRoom(code, id, name, room.hostId === id);
+    await enterRoom(code, id, name, room.hostId === id, false, room);
   } catch (error) {
     showLandingError(error.message || "Unable to join room. Check your connection and Firebase rules.");
   } finally {
@@ -194,11 +237,11 @@ function setEntryBusy(busy) {
   ui.create.textContent = busy ? "Connecting…" : "Create room ↗";
 }
 
-async function enterRoom(code, id, name, isHost, demo = false) {
+async function enterRoom(code, id, name, isHost, demo = false, roomData = null, savedTeam = null) {
   state.roomCode = code;
   state.playerId = id;
   state.playerName = name;
-  state.isHost = isHost;
+  state.isHost = roomData ? roomData.hostId === id : isHost;
   state.demo = demo;
   state.gpsStatus = "SEARCHING";
   state.gpsMode = "high";
@@ -214,17 +257,51 @@ async function enterRoom(code, id, name, isHost, demo = false) {
     return;
   }
 
+  const priorPlayer = roomData && roomData.players && roomData.players[id] || {};
+  const role = priorPlayer.role === "hunter" || priorPlayer.role === "runner"
+    ? priorPlayer.role
+    : savedTeam === "hunter" ? "hunter" : "runner";
+  const playerRecord = {
+    ...priorPlayer,
+    name,
+    role,
+    online: true,
+    joinedAt: priorPlayer.joinedAt || Date.now(),
+    gpsStatus: "SEARCHING"
+  };
+  delete playerRecord.lat;
+  delete playerRecord.lng;
+  delete playerRecord.accuracy;
+  delete playerRecord.updatedAt;
+  state.room = roomData ? {
+    ...roomData,
+    players: { ...(roomData.players || {}), [id]: playerRecord }
+  } : null;
+  state.players = state.room ? state.room.players : {};
+  state.trails = normalizeTrails(roomData && roomData.trails || {});
+  state.pingWindow = roomData && roomData.pingWindow || null;
+  savePlayerSession(code, id, name, role);
+
   const myRef = ref(db, playerPath());
-  await onDisconnect(myRef).update({ online: false });
+  try {
+    await onDisconnect(myRef).remove();
+    await set(myRef, playerRecord);
+  } catch (error) {
+    cleanupSession();
+    ui.game.hidden = true;
+    ui.landing.hidden = false;
+    throw new Error(`Could not restore your room presence: ${error.message}`);
+  }
   state.unsubscribers.push(onValue(ref(db, `rooms/${code}`), (snapshot) => {
     if (!snapshot.exists()) {
-      showToast("Room data is unavailable. The host may have removed it.");
-      return;
+      return handleRoomMissing();
     }
     const previousPingId = state.pingWindow && state.pingWindow.pingId;
     const wasSelfCaught = Boolean(state.players[state.playerId] && state.players[state.playerId].caught);
     state.room = snapshot.val();
     state.players = state.room.players || {};
+    const currentPlayer = state.players[state.playerId];
+    if (currentPlayer) savePlayerSession(code, id, currentPlayer.name || name, currentPlayer.role);
     state.trails = normalizeTrails(state.room.trails || {});
     state.pingWindow = state.room.pingWindow || null;
     if (state.pingWindow && state.pingWindow.pingId !== previousPingId) notifyPing(state.pingWindow);
@@ -246,7 +323,43 @@ async function enterRoom(code, id, name, isHost, demo = false) {
     ui.connection.innerHTML = `<i></i> ${connected ? "CONNECTED" : "OFFLINE"}`;
     if (connected) update(ref(db, playerPath()), { online: true, disconnectedAt: null }).catch((error) => showToast(`Presence update failed: ${error.message}`));
   }));
-  startLocationTracking("high");
+  if (!state.players[id]?.caught && getPhase(roomData && roomData.game, serverNow(), state.players) !== "ended") {
+    startLocationTracking("high");
+  }
+}
+
+async function resumeSavedSession() {
+  const saved = readPlayerSession();
+  if (!saved) return;
+  ui.name.value = saved.name;
+  ui.joinCode.value = saved.roomCode;
+  setEntryBusy(true);
+  try {
+    const snapshot = await get(ref(db, `rooms/${saved.roomCode}`));
+    if (!snapshot.exists()) {
+      clearPlayerSession();
+      showLandingError("Your saved room no longer exists. Create or join another room.");
+      return;
+    }
+    const room = snapshot.val();
+    const player = room.players && room.players[saved.playerId];
+    const team = player && ["hunter", "runner"].includes(player.role) ? player.role : saved.team;
+    await enterRoom(saved.roomCode, saved.playerId, saved.name, room.hostId === saved.playerId, false, room, team);
+  } catch (error) {
+    ui.landing.hidden = false;
+    ui.game.hidden = true;
+    showLandingError(`Could not resume your saved room: ${error.message}`);
+  } finally {
+    setEntryBusy(false);
+  }
+}
+
+function handleRoomMissing() {
+  clearPlayerSession();
+  cleanupSession();
+  ui.game.hidden = true;
+  ui.landing.hidden = false;
+  showLandingError("This room no longer exists. Create or join another room.");
 }
 
 function initializeMap() {
@@ -1279,11 +1392,12 @@ function timerTick() {
 async function leaveRoom() {
   if (!state.demo && state.roomCode && state.playerId) {
     try {
-      await update(ref(db, playerPath()), { online: false, leftAt: Date.now() });
+      await remove(ref(db, playerPath()));
     } catch (error) {
-      showToast(`Could not update presence: ${error.message}`);
+      showToast(`Could not remove your room presence: ${error.message}`);
     }
   }
+  clearPlayerSession();
   cleanupSession();
   ui.game.hidden = true;
   ui.landing.hidden = false;
@@ -1576,4 +1690,12 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") requestWakeLock();
 });
 
+function registerServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.register("./sw.js")
+    .catch((error) => console.warn("Service worker registration failed:", error));
+}
+
 state.timerId = setInterval(timerTick, 200);
+registerServiceWorker();
+resumeSavedSession();
