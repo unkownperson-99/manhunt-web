@@ -61,6 +61,7 @@ const state = {
   pingInFlight: false, toastTimer: null, pocketMode: false,
   serverTimeOffset: 0, lastNotifiedPingId: null, lastRenderedPingLive: false,
   pingStartTimeout: null, audioContext: null,
+  gpsStatus: "SEARCHING", gpsMode: "high",
   unsubscribers: [], currentPhase: "lobby", squadVisible: false,
   finishInFlight: false, demoCatchTarget: null,
   replayView: "mine", replayPlaying: false, replaySpeed: 1, replayTime: 0,
@@ -199,6 +200,9 @@ async function enterRoom(code, id, name, isHost, demo = false) {
   state.playerName = name;
   state.isHost = isHost;
   state.demo = demo;
+  state.gpsStatus = "SEARCHING";
+  state.gpsMode = "high";
+  ui.accuracy.textContent = "SEARCHING";
   if (!state.timerId) state.timerId = setInterval(timerTick, 200);
   ui.roomCode.textContent = code;
   ui.landing.hidden = true;
@@ -242,6 +246,7 @@ async function enterRoom(code, id, name, isHost, demo = false) {
     ui.connection.innerHTML = `<i></i> ${connected ? "CONNECTED" : "OFFLINE"}`;
     if (connected) update(ref(db, playerPath()), { online: true, disconnectedAt: null }).catch((error) => showToast(`Presence update failed: ${error.message}`));
   }));
+  startLocationTracking("high");
 }
 
 function initializeMap() {
@@ -272,10 +277,7 @@ function initializeMap() {
       showToast(`Could not save play zone: ${error.message}`);
     }
   });
-  $("locate-me").addEventListener("click", () => {
-    if (state.localPosition) state.map.setView([state.localPosition.lat, state.localPosition.lng], 17);
-    else showToast("Waiting for your GPS location.");
-  });
+  $("locate-me").addEventListener("click", requestFreshPosition);
   $("leave-room").addEventListener("click", leaveRoom);
   setTimeout(() => state.map.invalidateSize(), 100);
 }
@@ -304,7 +306,7 @@ function renderLobby() {
       ? `<button type="button" class="role-button ${role}-role" data-role-id="${escapeHtml(id)}">${roleLabel} ↻</button>`
       : `<span class="${caught ? "caught-badge" : "player-meta"}">${roleLabel}</span>`;
     const isSelf = id === state.playerId ? " · YOU" : "";
-    const gps = Number.isFinite(player.accuracy) ? `${Math.round(player.accuracy)}m GPS` : "NO GPS";
+    const gps = player.gpsStatus || (Number.isFinite(player.accuracy) ? `${Math.round(player.accuracy)}m GPS` : "NO GPS");
     return `<div class="player-row ${caught ? "caught-player" : ""}"><span class="player-icon ${role}"></span><span class="player-name">${escapeHtml(player.name || "Unknown")}${isSelf}</span><span class="player-meta ${player.online ? "" : "offline-label"}">${gps}<br>${player.online ? "ONLINE" : "OFFLINE"}</span>${roleControl}</div>`;
   }).join("");
   ui.playerList.innerHTML = html || `<div class="player-row"><span class="player-name">No players yet</span></div>`;
@@ -493,33 +495,112 @@ async function recordCaughtTrailPoint(playerId, player, caughtAt) {
   }
 }
 
-function startLocationTracking() {
+const GPS_OPTIONS = {
+  high: { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 },
+  fallback: { enableHighAccuracy: false, maximumAge: 30000, timeout: 20000 }
+};
+
+function gpsErrorStatus(error) {
+  if (error.code === 1) return "DENIED";
+  if (error.code === 2) return "UNAVAIL";
+  if (error.code === 3) return "TIMEOUT";
+  return "UNAVAIL";
+}
+
+function updateGpsError(error) {
+  console.warn("GPS error:", error.code, error.message);
+  const status = gpsErrorStatus(error);
+  const statusChanged = state.gpsStatus !== status
+    || Boolean(state.playerId && state.players[state.playerId]?.gpsStatus !== status);
+  state.gpsStatus = status;
+  if (state.playerId) {
+    const player = state.players[state.playerId] || { name: state.playerName, role: "runner", online: true };
+    player.gpsStatus = status;
+    state.players[state.playerId] = player;
+  }
+  ui.accuracy.textContent = status;
+  renderLobby();
+  if (statusChanged && !state.demo && state.roomCode && state.playerId) {
+    update(ref(db, playerPath()), { gpsStatus: status })
+      .catch((syncError) => showToast(`Could not sync GPS status: ${syncError.message}`));
+  }
+}
+
+function handleGpsError(error, source = "watch") {
+  updateGpsError(error);
+  if (![2, 3].includes(error.code)) {
+    if (source === "watch" && state.watchId !== null && navigator.geolocation) {
+      navigator.geolocation.clearWatch(state.watchId);
+      state.watchId = null;
+    }
+    return;
+  }
+
+  if (source === "watch" && state.gpsMode === "high") {
+    if (state.watchId !== null && navigator.geolocation) navigator.geolocation.clearWatch(state.watchId);
+    state.watchId = null;
+    state.gpsMode = "fallback";
+    startLocationTracking("fallback");
+  } else if (source === "current") {
+    navigator.geolocation.getCurrentPosition(
+      (position) => handleGpsPosition(position, true),
+      (fallbackError) => updateGpsError(fallbackError),
+      GPS_OPTIONS.fallback
+    );
+  }
+}
+
+async function handleGpsPosition(position, recenter = false) {
+  const coords = {
+    lat: position.coords.latitude,
+    lng: position.coords.longitude,
+    accuracy: Math.max(0, Math.round(position.coords.accuracy)),
+    updatedAt: Date.now()
+  };
+  state.localPosition = coords;
+  state.gpsStatus = null;
+  const player = state.players[state.playerId] || { name: state.playerName, role: "runner", online: true };
+  Object.assign(player, coords, { gpsStatus: null });
+  state.players[state.playerId] = player;
+  ui.accuracy.textContent = `${coords.accuracy} m`;
+  if (recenter && state.map) state.map.setView([coords.lat, coords.lng], 17);
+  renderLobby();
+  renderPlayers();
+  await recordTrailPoint(state.playerId, coords, false, Boolean(player.caught));
+  if (!state.demo && state.roomCode) {
+    try {
+      await update(ref(db, playerPath()), { ...coords, gpsStatus: null });
+    } catch (error) {
+      showToast(`GPS sync failed: ${error.message}`);
+    }
+  }
+}
+
+function startLocationTracking(mode = state.gpsMode) {
   if (!navigator.geolocation) {
-    showToast("GPS is not available in this browser.");
+    updateGpsError({ code: 2, message: "Geolocation is not available in this browser." });
     return;
   }
   if (state.watchId !== null) return;
-  state.watchId = navigator.geolocation.watchPosition(async (position) => {
-    const coords = {
-      lat: position.coords.latitude,
-      lng: position.coords.longitude,
-      accuracy: Math.max(0, Math.round(position.coords.accuracy)),
-      updatedAt: Date.now()
-    };
-    state.localPosition = coords;
-    renderPlayers();
-    await recordTrailPoint(state.playerId, coords, false, Boolean(state.players[state.playerId]?.caught));
-    if (!state.demo && state.roomCode) {
-      try {
-        await update(ref(db, playerPath()), coords);
-      } catch (error) {
-        showToast(`GPS sync failed: ${error.message}`);
-      }
-    }
-  }, (error) => {
-    const reason = error.code === 1 ? "Location permission denied." : error.code === 2 ? "GPS position unavailable." : "GPS request timed out.";
-    showToast(`${reason} Allow location access to play.`);
-  }, { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 });
+  state.gpsMode = mode;
+  state.watchId = navigator.geolocation.watchPosition(
+    (position) => handleGpsPosition(position),
+    (error) => handleGpsError(error, "watch"),
+    GPS_OPTIONS[mode]
+  );
+}
+
+function requestFreshPosition() {
+  if (!navigator.geolocation) {
+    updateGpsError({ code: 2, message: "Geolocation is not available in this browser." });
+    return;
+  }
+  ui.accuracy.textContent = state.gpsStatus || "SEARCHING";
+  navigator.geolocation.getCurrentPosition(
+    (position) => handleGpsPosition(position, true),
+    (error) => handleGpsError(error, "current"),
+    GPS_OPTIONS.high
+  );
 }
 
 async function requestWakeLock() {
@@ -1234,6 +1315,8 @@ function cleanupSession() {
   state.lastNotifiedPingId = null;
   state.lastRenderedPingLive = false;
   state.serverTimeOffset = 0;
+  state.gpsStatus = "SEARCHING";
+  state.gpsMode = "high";
   state.squadVisible = false;
   state.finishInFlight = false;
   state.demoCatchTarget = null;
